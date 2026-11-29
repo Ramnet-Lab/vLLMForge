@@ -491,6 +491,16 @@ docker build -t llmd/heretic:latest -f docker/heretic.Dockerfile docker/
 docker build -t llmd/finetune:latest -f docker/finetune.Dockerfile docker/
 ```
 
+Fine-tuning always uses an 80/20 training/validation split of the selected source
+rows (after `max_rows`), with validation rounded up. At least five distinct
+examples are required; duplicate normalized text is rejected. The fixed seed and
+content hashes keep membership stable when rows are reordered, and each output
+directory records membership in `split.json`. This rule also applies to direct
+API submissions and replayed older configs. Validation runs each epoch, and early
+stopping defaults to three evaluations without improvement (patience 1–20).
+The lowest-validation-loss checkpoint is reloaded before export. Two weight-only
+checkpoints are retained at most; optimizer state is not saved for resuming.
+
 The first training build downloads the Unsloth core image. Subsequent builds reuse
 its layers. `BASE_IMAGE` can deliberately override the training base, but a new
 image must pass an import/configuration check and an actual training step before

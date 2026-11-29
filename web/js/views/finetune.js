@@ -344,6 +344,11 @@ function control(name, prop, read, write) {
   const value = read();
   let input;
 
+  if (Object.hasOwn(prop, 'const')) {
+    return field(label(name), h('input', { type: 'text', value: String(prop.const), readonly: true }),
+      { flag: name, help: prop.description });
+  }
+
   if (prop.type === 'boolean') {
     input = h('input', {
       type: 'checkbox', checked: Boolean(value),
@@ -1347,8 +1352,12 @@ function updateRun(job) {
     stat('phase', progress.phase || job.status, meta.export || ''),
     stat('step', progress.total_steps ? `${progress.step || 0}/${progress.total_steps}` : '—',
       progress.epoch !== undefined ? `epoch ${Number(progress.epoch).toFixed(2)}` : ''),
-    stat('loss', Number.isFinite(progress.loss) ? Number(progress.loss).toFixed(4) : '—',
+    stat('training loss', Number.isFinite(progress.loss) ? Number(progress.loss).toFixed(4) : '—',
       history.length ? `from ${Number(history[0][1]).toFixed(3)}` : ''),
+    stat('validation loss', Number.isFinite(progress.eval_loss) ? Number(progress.eval_loss).toFixed(4) : '—',
+      Number.isFinite(progress.best_eval_loss) ? `best ${Number(progress.best_eval_loss).toFixed(4)}` : 'evaluated each epoch'),
+    stat('training / validation', progress.validation_rows !== undefined
+      ? `${progress.train_rows} / ${progress.validation_rows}` : '—', 'required 80/20 split'),
     stat('learning rate',
       Number.isFinite(progress.learning_rate) ? progress.learning_rate.toExponential(2) : '—',
       Number.isFinite(progress.grad_norm) ? `grad norm ${progress.grad_norm.toFixed(2)}` : ''),

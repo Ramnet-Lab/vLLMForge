@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import math
 import os
 import sys
 import time
@@ -27,9 +28,14 @@ from typing import Any
 import unsloth  # noqa: F401
 from unsloth import FastLanguageModel
 from datasets import load_dataset
-from transformers import TrainerCallback
+from transformers import EarlyStoppingCallback, TrainerCallback
 from trl import SFTConfig, SFTTrainer
 # isort: on
+
+try:  # Direct container entrypoint vs package imports in tests.
+    from finetune_policy import split_indices
+except ModuleNotFoundError:
+    from app.workers.finetune_policy import split_indices
 
 PROGRESS = "@@PROGRESS@@"
 RESULT = "@@RESULT@@"
@@ -151,6 +157,10 @@ class ProgressCallback(TrainerCallback):
     def on_train_begin(self, args, state, control, **kwargs) -> None:
         self.started = time.monotonic()
 
+    def on_epoch_end(self, args, state, control, **kwargs) -> None:
+        if control.should_evaluate:
+            phase("validating")
+
     def on_log(self, args, state, control, logs=None, **kwargs) -> None:
         emit(
             PROGRESS,
@@ -164,6 +174,13 @@ class ProgressCallback(TrainerCallback):
 
 
 def train(cfg: dict[str, Any], model, tokenizer, dataset, text_field: str, out: Path):
+    # Enforce here as well as in the API: replayed/older configs cannot disable it.
+    if cfg.get("validation_split", 0.2) != 0.2 or cfg.get("split_seed", 3407) != 3407:
+        raise ValueError("Training requires the fixed 80/20 validation policy")
+    train_ids, val_ids, split = split_indices(dataset[text_field])
+    (out / "split.json").write_text(json.dumps(split, indent=2) + "\n")
+    emit(PROGRESS, {"phase": "training", **{key: split[key] for key in
+         ("train_rows", "validation_rows", "validation_split")}})
     max_steps = int(cfg.get("max_steps") or 0)
     args = SFTConfig(
         output_dir=str(out / "checkpoints"),
@@ -180,16 +197,41 @@ def train(cfg: dict[str, Any], model, tokenizer, dataset, text_field: str, out: 
         logging_steps=int(cfg["logging_steps"]),
         max_length=int(cfg["max_seq_length"]),
         dataset_text_field=text_field,
-        save_strategy="no",
+        eval_strategy="epoch",
+        per_device_eval_batch_size=1,
+        eval_accumulation_steps=1,
+        prediction_loss_only=True,
+        save_strategy="epoch",
+        save_total_limit=2,
+        save_only_model=True,
+        load_best_model_at_end=True,
+        metric_for_best_model="eval_loss",
+        greater_is_better=False,
         report_to="none",
     )
     trainer = SFTTrainer(
         model=model,
-        train_dataset=dataset,
+        train_dataset=dataset.select(train_ids),
+        eval_dataset=dataset.select(val_ids),
         args=args,
-        callbacks=[ProgressCallback()],
+        callbacks=[ProgressCallback(), EarlyStoppingCallback(
+            early_stopping_patience=max(1, int(cfg.get("early_stopping_patience", 3)))
+        )],
     )
-    return trainer.train()
+    result = trainer.train()
+    if (trainer.state.best_metric is None or not math.isfinite(trainer.state.best_metric)
+            or not trainer.state.best_model_checkpoint):
+        raise RuntimeError("Training ended without a validated best checkpoint; refusing to export")
+    validation = {
+        "train_rows": split["train_rows"], "validation_rows": split["validation_rows"],
+        "validation_split": 0.2, "split_seed": 3407,
+        "best_eval_loss": trainer.state.best_metric,
+        "best_checkpoint": trainer.state.best_model_checkpoint,
+        "stopped_early": trainer.state.global_step < trainer.state.max_steps,
+    }
+    result.metrics.update(validation)
+    emit(PROGRESS, validation)
+    return result
 
 
 def save(cfg: dict[str, Any], model, tokenizer, out: Path) -> dict[str, Any]:

@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import re
 import uuid
@@ -167,6 +168,15 @@ class FinetuneConfig(BaseModel):
                                       "progress chart."
     )
 
+    validation_split: Literal[0.2] = Field(
+        0.2, description="Required 80/20 holdout. Validation rows round up; at least 5 distinct examples."
+    )
+    split_seed: Literal[3407] = Field(3407, description="Fixed holdout seed; membership is reproducible.")
+    eval_strategy: Literal["epoch"] = Field("epoch", description="Validate and save a checkpoint each epoch.")
+    early_stopping_patience: int = Field(
+        3, ge=1, le=20, description="Stop after this many evaluations without improved validation loss. Export the best checkpoint."
+    )
+
     export: Literal["adapter", "merged_16bit", "merged_4bit", "gguf"] = Field(
         "adapter",
         description=(
@@ -202,6 +212,11 @@ FORM_GROUPS = [
         "fields": ["per_device_train_batch_size", "gradient_accumulation_steps", "warmup_steps",
                    "max_steps", "num_train_epochs", "learning_rate", "optim", "weight_decay",
                    "lr_scheduler_type", "seed", "logging_steps"],
+    },
+    {
+        "id": "validation", "title": "Validation",
+        "blurb": "Every dataset uses 80% for training and 20% for validation (rounded up). At least 5 distinct examples are required. The best validation checkpoint is exported.",
+        "fields": ["validation_split", "split_seed", "eval_strategy", "early_stopping_patience"],
     },
     {
         "id": "export",
@@ -272,6 +287,8 @@ def build_job(config: FinetuneConfig) -> jobs.JobSpec:
         raise ValueError("a dataset is required: give a hub id or upload a JSONL file")
     if config.full_finetuning and config.export != "adapter":
         raise ValueError("full fine-tuning produces a whole model; leave export as 'adapter'")
+    if config.dataset.max_rows and config.dataset.max_rows < 5:
+        raise ValueError("At least 5 examples are required for the mandatory 80/20 split")
 
     run_id = uuid.uuid4().hex[:12]
     run_dir = jobs.output_dir(run_id, _slug(config.name or config.model.split("/")[-1]))
@@ -285,6 +302,8 @@ def build_job(config: FinetuneConfig) -> jobs.JobSpec:
         host_path = dataset_path(config.dataset.reference)
         if not host_path.exists():
             raise ValueError(f"no such dataset file: {host_path}")
+        if validate_jsonl(host_path.read_bytes())["rows"] < 5:
+            raise ValueError("At least 5 examples are required for the mandatory 80/20 split")
         payload["dataset"]["reference"] = f"/datasets/{host_path.name}"
     (run_dir / "config.json").write_text(json.dumps(payload, indent=2))
 
@@ -341,7 +360,9 @@ def parse_progress(line: str, progress: dict) -> dict | None:
     update: dict[str, Any] = {}
     if "phase" in payload:
         update["phase"] = payload["phase"]
-    for key in ("learning_rate", "epoch", "grad_norm", "train_runtime", "train_loss"):
+    for key in ("learning_rate", "epoch", "grad_norm", "train_runtime", "train_loss",
+                "eval_loss", "eval_runtime", "train_rows", "validation_rows", "validation_split",
+                "best_eval_loss", "best_checkpoint", "stopped_early"):
         if key in payload:
             update[key] = payload[key]
 
@@ -358,6 +379,7 @@ def parse_progress(line: str, progress: dict) -> dict | None:
             update["eta"] = round(elapsed / step * max(0, total - step), 1)
 
     if "loss" in payload:
+        update["phase"] = "training"
         loss = float(payload["loss"])
         update["loss"] = loss
         # The sparkline wants the whole curve, and nothing else keeps it: the
@@ -365,6 +387,13 @@ def parse_progress(line: str, progress: dict) -> dict | None:
         history = list(progress.get("loss_history") or [])
         history.append([step, round(loss, 5)])
         update["loss_history"] = history[-500:]
+    if "eval_loss" in payload:
+        loss = float(payload["eval_loss"])
+        history = list(progress.get("eval_loss_history") or [])
+        history.append([step, round(loss, 5)])
+        update["eval_loss_history"] = history[-500:]
+        if math.isfinite(loss):
+            update["best_eval_loss"] = min(loss, progress.get("best_eval_loss", loss))
     return update
 
 
