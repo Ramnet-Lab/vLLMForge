@@ -20,7 +20,7 @@ MAX_UPLOAD_BYTES = 512 * 1024 * 1024
 class BuildIn(BaseModel):
     build_args: dict[str, str] = Field(
         default_factory=dict,
-        description="Dockerfile ARGs, e.g. {'UNSLOTH_VERSION': '2026.8.19'} to pin a release.",
+        description="Optional BASE_IMAGE override; defaults to the digest-pinned Unsloth training image.",
     )
 
 

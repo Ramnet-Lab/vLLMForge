@@ -152,19 +152,16 @@ if ! command -v docker >/dev/null; then
 else
     build_image() {
         local role="$1" tag="$2" dockerfile="$3" required="${4:-no}"
-        # Which base to build ON. Defaults to the vLLM base, which is right for
-        # three of the four images — they are all layers on top of the same vLLM
-        # container. The llama.cpp image is not: its upstream is a llama.cpp
-        # server build, and handing it an NGC vLLM base would produce an image
-        # with no llama-server in it at all.
-        local base="${5:-${VLLM_BASE:-}}"
+        # An explicitly empty fifth argument keeps the Dockerfile's pinned base.
+        # Fine-tuning uses Unsloth's curated environment; llama.cpp has its own base.
+        local base="${5-${VLLM_BASE:-}}"
         local base_arg=""
         [ -n "$base" ] && base_arg="--build-arg BASE_IMAGE=$base"
         if docker image inspect "$tag" >/dev/null 2>&1; then
             note "$tag is already built"
             return
         fi
-        note "$tag is missing (adds ~0.5 GB on top of the vLLM base image)"
+        note "$tag is missing; its base image will be pulled if needed"
         # A required image is not a question. Skipping it leaves an install that
         # looks finished and cannot start a single container, and `confirm` says
         # no to everything when stdin is not a terminal — so CI, a piped run and
@@ -214,7 +211,7 @@ print(f"VLLM_BASE_WHY={why!r}")')"
     # does NOT sit on the vLLM base.
     build_image llama.cpp "$LLAMACPP_TAG" llamacpp.Dockerfile no "$LLAMACPP_BASE"
     build_image Heretic "$HERETIC_TAG" heretic.Dockerfile
-    build_image fine-tuning "$FINETUNE_TAG" finetune.Dockerfile
+    build_image fine-tuning "$FINETUNE_TAG" finetune.Dockerfile no ""
 fi
 
 PORT="$(cd "$REPO" && "$VENV/bin/python" -c \

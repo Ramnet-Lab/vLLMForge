@@ -475,41 +475,36 @@ document to read before using this tool.
 
 ## The worker images
 
-There are four, all built from `docker/*.Dockerfile` and none of them pullable.
-`llmd/vllm:latest` is the one vLLM servers run; Heretic and Unsloth each add a
-layer the vLLM image does not provide; `llmd/llamacpp:latest` is the second
-serving engine and is the odd one out — it is built on a llama.cpp server image,
-not on the vLLM base, and handing it `LLMD_VLLM_BASE_IMAGE` would produce an
-image with no `llama-server` in it at all. `scripts/setup.sh` passes it its own
-base for that reason.
+The four local worker tags are built from `docker/*.Dockerfile`:
 
-The other three are built **on top of** `LLMD_VLLM_BASE_IMAGE`, and that is not
-an implementation detail: the NGC image
-already carries working aarch64 CUDA 13 builds of torch, xformers, triton and
-flash-attn, which is why nothing in either build compiles. Unsloth's own
-DGX Spark Dockerfile builds those from source and takes ten minutes to fail in
-interesting ways.
+- `llmd/vllm:latest` serves models using the configured vLLM base.
+- `llmd/heretic:latest` adds Heretic to that serving base.
+- `llmd/llamacpp:latest` uses its own llama.cpp server base.
+- `llmd/finetune:latest` uses the official Unsloth core image, pinned by digest in
+  `docker/finetune.Dockerfile`. Its training dependencies stay together; the setup
+  script does not override this base with the serving image.
 
-Build them from the Heretic and Fine-tune tabs (a button, streaming the build
-log like any other job), from `scripts/setup.sh`, or by hand:
+Build training images from their tabs, from `scripts/setup.sh`, or by hand:
 
 ```bash
-docker build -t llmd/heretic:latest  -f docker/heretic.Dockerfile  docker/
+docker build -t llmd/heretic:latest -f docker/heretic.Dockerfile docker/
 docker build -t llmd/finetune:latest -f docker/finetune.Dockerfile docker/
 ```
 
-Each is a single `pip install` layer over the base image. Measured on this box
-with `--no-cache` and the base image already present: 28 seconds for Heretic,
-14 seconds for fine-tuning, adding 505 MB and 514 MB respectively. The images
-report as 22.5 GB because they share the base's 22 GB of layers. If the base
-image is *not* pulled, that 22 GB download is the whole cost.
+The first training build downloads the Unsloth core image. Subsequent builds reuse
+its layers. `BASE_IMAGE` can deliberately override the training base, but a new
+image must pass an import/configuration check and an actual training step before
+use. Individual `UNSLOTH_VERSION` / `TRL_VERSION` build arguments are no longer
+used: installing those independently over vLLM produced an incompatible stack,
+including Gemma 4's `AmbiguousGlobalPerLayerAttributeError` during model loading.
 
-Two build arguments are worth knowing. `HERETIC_REF` (default `master`) selects
-the Heretic commit — master is required, because the 1.4.0 release cannot save a
-model without a human answering a menu, and the built image records the commit
-pip actually resolved so the tab can show it. The fine-tuning Dockerfile takes
-optional version pins (`UNSLOTH_VERSION`, `TRL_VERSION`, …); unpinned means
-"whatever pip resolves today", and Unsloth ships roughly weekly.
+For QLoRA, select a training-compatible checkpoint such as
+`unsloth/gemma-4-31B-it-unsloth-bnb-4bit`. NVIDIA's ModelOpt NVFP4 serving checkpoint
+is not the same format as bitsandbytes 4-bit training. Keep the original model
+available for serving; deploy the resulting adapter or merged weights separately.
+
+`HERETIC_REF` (default `master`) still selects the Heretic commit. The built image
+records the resolved commit so the tab can show it.
 
 ## Where things live
 

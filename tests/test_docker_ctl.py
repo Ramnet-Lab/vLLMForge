@@ -41,6 +41,18 @@ def test_preview_quotes_what_a_shell_would_mangle():
     assert "'echo hi there'" in docker_ctl.preview(argv)
 
 
+def test_command_preview_hides_credentials_without_changing_execution():
+    argv = docker_ctl.build_run_argv(
+        name="training", image="img", command=["python", "train.py"],
+        env={"HF_TOKEN": "private-hub-token", "HF_HOME": "/hf", "API_KEY": "private-api-key"},
+    )
+    visible = docker_ctl.preview(argv)
+    assert "private-hub-token" not in visible and "private-api-key" not in visible
+    assert "HF_TOKEN=[REDACTED]" in visible and "HF_HOME=/hf" in visible
+    assert "HF_TOKEN=private-hub-token" in argv  # Execution still receives the real credential.
+    assert "hidden" not in docker_ctl.preview(["docker", "run", "--env=PASSWORD=hidden", "img"])
+
+
 def test_ui_status_collapses_docker_s_state_machine():
     assert ContainerState("n", exists=False).ui_status == "absent"
     assert ContainerState("n", exists=True, running=True, status="running").ui_status == "running"

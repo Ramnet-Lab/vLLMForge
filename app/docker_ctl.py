@@ -425,5 +425,19 @@ async def build_image(
 
 
 def preview(argv: Sequence[str]) -> str:
-    """A copy-pasteable rendering of a command, for the UI's 'show command' box."""
-    return " ".join(shlex.quote(part) for part in argv)
+    """Render commands for logs/UI without exposing secret environment values."""
+    def safe_env(value: str) -> str:
+        key, separator, _ = value.partition("=")
+        if separator and any(word in key.upper() for word in (
+            "TOKEN", "PASSWORD", "SECRET", "API_KEY", "ACCESS_KEY", "PRIVATE_KEY"
+        )):
+            return key + "=[REDACTED]"
+        return value
+
+    visible = list(argv)
+    for index, part in enumerate(argv):
+        if index and argv[index - 1] in {"-e", "--env"}:
+            visible[index] = safe_env(part)
+        elif part.startswith("--env="):
+            visible[index] = "--env=" + safe_env(part[len("--env="):])
+    return " ".join(shlex.quote(part) for part in visible)
