@@ -8,6 +8,8 @@ from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, Field
 
 from app import catalog, db, hf
+from app.config import settings
+from app.workers.finetune_exports import list_models
 
 router = APIRouter(prefix="/hub", tags=["hub"])
 
@@ -52,6 +54,11 @@ async def available() -> dict:
     """Everything on this box that a model picker can offer: cached repos plus
     the merged outputs of finished Heretic and fine-tuning runs."""
     return await catalog.loadable_models()
+
+
+@router.get("/exports")
+async def exports() -> dict:
+    return {"models": await asyncio.to_thread(list_models, settings.output_dir / "models")}
 
 
 # --- datasets -----------------------------------------------------------

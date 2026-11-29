@@ -26,6 +26,7 @@ from typing import Any
 
 from app import engines, gguf, hf, jobs, servers
 from app.config import settings
+from app.workers.finetune_exports import list_models
 
 # A directory only counts as a model if something could actually open it.
 REQUIRED_FILE = "config.json"
@@ -151,9 +152,17 @@ def _finetune_outputs(engine: str = "vllm") -> list[dict]:
     return out
 
 
+def _saved_models() -> list[dict]:
+    return [_entry(item["path"], item["name"], kind="path",
+                   detail=f"{item['size_bytes'] / 1024 ** 3:.1f} GiB · merged 16-bit",
+                   note=f"Fine-tune of {item['source_model']}")
+            for item in list_models(settings.output_dir / "models")]
+
+
 def _groups(local: dict) -> list[dict]:
     groups = [
         {"id": "cached", "label": "Cached models", "items": _cached_models(local)},
+        {"id": "saved", "label": "Saved models", "items": _saved_models()},
         {"id": "heretic", "label": "Heretic results", "items": _heretic_outputs()},
         {"id": "finetune", "label": "Fine-tune results", "items": _finetune_outputs()},
     ]
@@ -394,7 +403,7 @@ async def path_options(engine: str = "vllm") -> dict[str, Any]:
 
     def build() -> dict[str, list[dict]]:
         if chosen.name == "vllm":
-            models = _cached_models(local) + _heretic_outputs() + _finetune_outputs("vllm")
+            models = _cached_models(local) + _saved_models() + _heretic_outputs() + _finetune_outputs("vllm")
             gguf_files = None
         else:
             models = _gguf_files(local)

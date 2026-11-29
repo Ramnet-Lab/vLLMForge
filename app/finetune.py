@@ -23,10 +23,11 @@ import uuid
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from app import db, docker_ctl, events, hf, jobs, safety, servers
 from app.config import settings
+from app.workers import finetune_exports
 
 log = logging.getLogger("llmd.finetune")
 
@@ -188,6 +189,16 @@ class FinetuneConfig(BaseModel):
         "q4_k_m", description="Quantisation for the GGUF export."
     )
     dataset: DatasetSpec = Field(default_factory=DatasetSpec)
+    output_model_name: str = Field("", max_length=64, description="Name in the model store for a merged_16bit export. Blank keeps the legacy run-folder export.")
+    chat_template_override: str | dict[str, str] | None = Field(None, description="Exact tokenizer template used to render preformatted training rows; preserved in the exported model.")
+
+    @model_validator(mode="after")
+    def named_export(self):
+        if self.output_model_name:
+            finetune_exports.validate_name(self.output_model_name)
+            if self.export != "merged_16bit" or self.full_finetuning:
+                raise ValueError("A named model store export requires merged_16bit LoRA training")
+        return self
 
 
 FORM_GROUPS = [
@@ -222,7 +233,7 @@ FORM_GROUPS = [
         "id": "export",
         "title": "Export",
         "blurb": "An adapter alone cannot be served: its recorded base is a bnb-4bit repo.",
-        "fields": ["export", "gguf_quant"],
+        "fields": ["export", "output_model_name", "gguf_quant"],
     },
 ]
 
@@ -289,12 +300,15 @@ def build_job(config: FinetuneConfig) -> jobs.JobSpec:
         raise ValueError("full fine-tuning produces a whole model; leave export as 'adapter'")
     if config.dataset.max_rows and config.dataset.max_rows < 5:
         raise ValueError("At least 5 examples are required for the mandatory 80/20 split")
+    if config.output_model_name:
+        finetune_exports.check_destination(settings.output_dir / "models", config.output_model_name)
 
     run_id = uuid.uuid4().hex[:12]
     run_dir = jobs.output_dir(run_id, _slug(config.name or config.model.split("/")[-1]))
 
     payload = config.model_dump()
     payload["output_dir"] = "/out"
+    payload["model_store_dir"] = "/model-store"
     # Container writes land as root otherwise, and the dashboard could then
     # neither read the adapter nor delete the run.
     payload["uid"], payload["gid"] = os.getuid(), os.getgid()
@@ -322,6 +336,7 @@ def build_job(config: FinetuneConfig) -> jobs.JobSpec:
             docker_ctl.Mount(settings.hf_cache, "/hf"),
             docker_ctl.Mount(settings.dataset_dir, "/datasets", read_only=True),
             docker_ctl.Mount(run_dir, "/out"),
+            *([docker_ctl.Mount(settings.output_dir / "models", "/model-store")] if config.output_model_name else []),
             docker_ctl.Mount(WORKER_DIR, "/worker", read_only=True),
         ],
         gpu=True,
@@ -452,6 +467,11 @@ async def check_memory(config: FinetuneConfig) -> dict:
     budget = await safety.current_budget()
     payload = budget.as_dict()
     need, params_b, basis = estimate_bytes(config)
+    if config.output_model_name:
+        try:
+            finetune_exports.check_destination(settings.output_dir / "models", config.output_model_name)
+        except ValueError as exc:
+            return safety.Verdict(ok=False, level="block", message=str(exc), budget=payload).as_dict()
     # `label` rather than the fraction: a tenant whose engine declares no
     # utilisation has util=None, and formatting that with :g raises. For one
     # that does declare it the label is the identical string.
@@ -796,6 +816,14 @@ def serve_plan(job: dict, *, name: str) -> dict:
 
     config = meta.get("config") or {}
     export = meta.get("export") or result.get("export") or "adapter"
+    if config.get("output_model_name"):
+        model_name = finetune_exports.validate_name(config["output_model_name"])
+        directory = settings.output_dir / "models" / model_name
+        if not (directory / finetune_exports.MANIFEST).is_file():
+            raise ValueError("The named model has not finished publishing")
+        finetune_exports.validate_model(directory)
+        return {"engine": "vllm", "model": _served_path(directory), "args": {},
+                "adapter": None, "note": f"Serving {model_name} as a standalone 16-bit model."}
 
     # A gguf export is a llama.cpp model, and until there was a llama.cpp engine
     # this branch did not exist: "gguf".startswith("merged") is False, so a gguf

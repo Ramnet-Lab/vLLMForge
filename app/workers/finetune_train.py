@@ -34,8 +34,10 @@ from trl import SFTConfig, SFTTrainer
 
 try:  # Direct container entrypoint vs package imports in tests.
     from finetune_policy import split_indices
+    import finetune_exports
 except ModuleNotFoundError:
     from app.workers.finetune_policy import split_indices
+    from app.workers import finetune_exports
 
 PROGRESS = "@@PROGRESS@@"
 RESULT = "@@RESULT@@"
@@ -63,6 +65,8 @@ def load_model(cfg: dict[str, Any]):
         full_finetuning=bool(cfg.get("full_finetuning", False)),
         token=os.environ.get("HF_TOKEN") or None,
     )
+    if cfg.get("chat_template_override") is not None:
+        tokenizer.chat_template = cfg["chat_template_override"]
     if cfg.get("full_finetuning"):
         return model, tokenizer
     model = FastLanguageModel.get_peft_model(
@@ -234,7 +238,7 @@ def train(cfg: dict[str, Any], model, tokenizer, dataset, text_field: str, out: 
     return result
 
 
-def save(cfg: dict[str, Any], model, tokenizer, out: Path) -> dict[str, Any]:
+def save(cfg: dict[str, Any], model, tokenizer, out: Path, destination=None, metrics=None) -> dict[str, Any]:
     """Write the artefacts the export option asks for.
 
     adapter and merged_16bit have both been run on this box. merged_4bit and
@@ -265,9 +269,13 @@ def save(cfg: dict[str, Any], model, tokenizer, out: Path) -> dict[str, Any]:
 
     if export in ("merged_16bit", "merged_4bit"):
         phase(f"exporting {export}")
-        merged = out / export
-        model.save_pretrained_merged(str(merged), tokenizer, save_method=export)
-        artefacts["merged_dir"] = str(merged)
+        merged = destination[0] if destination else out / export
+        model.save_pretrained_merged(str(merged), tokenizer, save_method=export, maximum_memory_usage=0.5)
+        if destination:
+            phase("publishing model to Forge")
+            artefacts["model_store"] = finetune_exports.publish(destination, cfg, metrics or {})
+            chown_tree(destination[1], int(cfg.get("uid", -1)), int(cfg.get("gid", -1)))
+        artefacts["merged_dir"] = artefacts.get("model_store", {}).get("path", str(merged))
     elif export == "gguf":
         phase("exporting gguf")
         gguf = out / "gguf"
@@ -301,23 +309,26 @@ def main() -> int:
     out = Path(cfg["output_dir"])
     out.mkdir(parents=True, exist_ok=True)
 
+    reservation = (finetune_exports.reserve_destination(cfg["model_store_dir"], cfg["output_model_name"])
+                   if cfg.get("output_model_name") else contextlib.nullcontext(None))
     try:
-        phase(f"loading {cfg['model']}")
-        model, tokenizer = load_model(cfg)
-        phase("preparing dataset")
-        dataset, text_field = build_dataset(cfg, tokenizer)
-        phase("training")
-        result = train(cfg, model, tokenizer, dataset, text_field, out)
-        phase("saving")
-        artefacts = save(cfg, model, tokenizer, out)
-        emit(
-            RESULT,
-            {
-                "model": cfg["model"],
-                "metrics": {k: v for k, v in (result.metrics or {}).items()},
-                **artefacts,
-            },
-        )
+        with reservation as destination:
+            phase(f"loading {cfg['model']}")
+            model, tokenizer = load_model(cfg)
+            phase("preparing dataset")
+            dataset, text_field = build_dataset(cfg, tokenizer)
+            phase("training")
+            result = train(cfg, model, tokenizer, dataset, text_field, out)
+            phase("saving")
+            artefacts = save(cfg, model, tokenizer, out, destination, result.metrics)
+            emit(
+                RESULT,
+                {
+                    "model": cfg["model"],
+                    "metrics": {k: v for k, v in (result.metrics or {}).items()},
+                    **artefacts,
+                },
+            )
     finally:
         chown_tree(out, int(cfg.get("uid", -1)), int(cfg.get("gid", -1)))
     return 0

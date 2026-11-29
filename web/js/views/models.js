@@ -127,6 +127,7 @@ function freeDisk() {
 /* --- local cache -------------------------------------------------------- */
 
 async function loadLocal() {
+  loadExports();
   const wanted = state.node;
   try {
     const query = wanted ? `?node=${encodeURIComponent(wanted)}` : '';
@@ -139,6 +140,28 @@ async function loadLocal() {
   }
   renderLocal();
   renderResults();
+}
+
+async function loadExports() {
+  const target = state.nodes.exports;
+  if (!target) return;
+  if (state.node) {
+    mount(target, h('p', { class: 'muted' }, 'Select the local node to view its saved models.'));
+    return;
+  }
+  try {
+    const payload = await get('/hub/exports');
+    if (state.node || state.nodes.exports !== target) return;
+    mount(target, ...(payload.models.length ? payload.models.map(model =>
+      h('div', { class: 'models-dl' },
+        h('strong', null, model.name),
+        h('p', null, `${bytes(model.size_bytes)} · standalone 16-bit · from ${model.source_model}`),
+        h('code', null, model.path),
+        h('p', null, 'Available in the Serve model picker.')))
+      : [h('p', { class: 'muted' }, 'Named fine-tuning exports will appear here after merging finishes.')]));
+  } catch (error) {
+    if (!state.node && state.nodes.exports === target) mount(target, notice('danger', error.message));
+  }
 }
 
 async function loadRegistry() {
@@ -715,6 +738,7 @@ export async function render(container, ctx) {
     downloads: h('div', null),
     tabs: h('div', null),
     local: h('div', null),
+    exports: h('div', null),
     results: h('div', null),
   };
 
@@ -755,6 +779,7 @@ export async function render(container, ctx) {
       sub: 'per node',
       body: [state.nodes.tabs, state.nodes.local],
     }),
+    panel('Saved models', { sub: 'local node', body: [state.nodes.exports] }),
     panel('HuggingFace Hub', {
       sub: 'search',
       flush: true,
