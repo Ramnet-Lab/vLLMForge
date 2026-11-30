@@ -258,7 +258,7 @@ def _render(arg: dict[str, Any], value: Any) -> list[str]:
         if truthy:
             return [flag]
         if arg.get("negatable"):
-            return [f"--no-{flag.lstrip('-')}"]
+            return [arg.get("negative_flag") or f"--no-{flag.lstrip('-')}"]
         return []
 
     if widget == "list":

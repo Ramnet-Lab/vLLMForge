@@ -46,8 +46,18 @@ def test_defaults_are_omitted():
 
 def test_false_boolean_uses_the_negated_flag_when_one_exists():
     argv = vllm_spec.build_argv("m", {"enable_prefix_caching": False})
-    assert "--no-enable-prefix-caching" in argv
+    spec = vllm_spec.by_dest()["enable_prefix_caching"]
+    assert (spec.get("negative_flag") or "--no-enable-prefix-caching") in argv
     assert "--enable-prefix-caching" not in argv
+
+
+def test_modern_enable_disable_flags_and_legacy_negation():
+    modern = {"flag": "--disable-custom-all-reduce", "widget": "bool",
+              "negatable": True, "negative_flag": "--enable-custom-all-reduce"}
+    assert vllm_spec._render(modern, False) == ["--enable-custom-all-reduce"]
+    assert vllm_spec._render(modern, True) == ["--disable-custom-all-reduce"]
+    legacy = {"flag": "--enable-prefix-caching", "widget": "bool", "negatable": True}
+    assert vllm_spec._render(legacy, False) == ["--no-enable-prefix-caching"]
 
 
 def test_managed_flags_are_never_emitted():

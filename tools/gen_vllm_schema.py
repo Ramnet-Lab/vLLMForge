@@ -32,7 +32,12 @@ HELP_COLUMN = 24
 INTROSPECT = r'''
 import json
 from vllm.utils.argparse_utils import FlexibleArgumentParser
-from vllm.entrypoints.openai.cli_args import make_arg_parser
+try:
+    from vllm.entrypoints.common.cli_args import make_arg_parser
+except ModuleNotFoundError as exc:
+    if exc.name not in {"vllm.entrypoints.common", "vllm.entrypoints.common.cli_args"}:
+        raise
+    from vllm.entrypoints.openai.cli_args import make_arg_parser
 
 parser = make_arg_parser(FlexibleArgumentParser())
 
@@ -52,6 +57,11 @@ try:
     registries["reasoning_parser"] = sorted(ReasoningParserManager.list_registered())
 except Exception:
     pass
+try:
+    from vllm.config.cache import KV_CACHE_DTYPES
+    registries["kv_cache_dtype"] = sorted(KV_CACHE_DTYPES)
+except ImportError:
+    pass  # Older versions expose these through argparse choices.
 
 group_of = {}
 for group in parser._action_groups:
@@ -72,6 +82,8 @@ for action in parser._actions:
     if not action.option_strings or action.dest in ("help", "config"):
         continue
     kind = type(action).__name__
+    negatives = getattr(action, "negative_option_strings", set())
+    negative_flag = next((f for f in action.option_strings if f in negatives), None)
     out.append({
         "dest": action.dest,
         "flags": list(action.option_strings),
@@ -83,6 +95,7 @@ for action in parser._actions:
         "action": kind,
         "group": group_of.get(id(action), "options"),
         "required": bool(action.required),
+        "negative_flag": negative_flag,
     })
 
 import vllm
@@ -196,7 +209,7 @@ _FLOAT_TYPES = {"float"}
 
 
 def classify(arg: dict) -> str:
-    if arg["action"] in ("_StoreTrueAction", "_StoreFalseAction", "BooleanOptionalAction"):
+    if arg["action"] in ("_StoreTrueAction", "_StoreFalseAction", "BooleanOptionalAction", "EnableDisableAction"):
         return "bool"
     if any(f.startswith("--no-") for f in arg["flags"]):
         return "bool"
@@ -245,7 +258,7 @@ def main() -> None:
     for arg in data["args"]:
         arg["widget"] = classify(arg)
         arg["flag"] = primary_flag(arg)
-        arg["negatable"] = any(f.startswith("--no-") for f in arg["flags"])
+        arg["negatable"] = bool(arg.get("negative_flag")) or any(f.startswith("--no-") for f in arg["flags"])
         for flag in arg["flags"]:
             if help_by_flag.get(flag):
                 arg["help"] = help_by_flag[flag]
