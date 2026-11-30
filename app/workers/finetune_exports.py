@@ -61,13 +61,20 @@ def reserve_destination(root, name):
                 shutil.rmtree(staging)
 
 
-def validate_model(directory):
+def validate_model(directory, expected_format="merged_16bit"):
     """Check all shard headers without reading tens of GB of tensor data."""
     directory = Path(directory)
     config = json.loads((directory / "config.json").read_text())
     if not isinstance(config, dict) or not (config.get("model_type") or config.get("architectures")):
         raise ValueError("Merged model has no model architecture")
-    if config.get("quantization_config") or (directory / "adapter_config.json").exists():
+    quantized = bool(config.get("quantization_config")) or (directory / "hf_quant_config.json").exists()
+    if (directory / "adapter_config.json").exists():
+        raise ValueError("Expected a standalone model, not an adapter")
+    if expected_format == "nvfp4":
+        extra = json.loads((directory / "hf_quant_config.json").read_text()) if (directory / "hf_quant_config.json").exists() else {}
+        if "nvfp4" not in json.dumps([config.get("quantization_config"), extra]).lower():
+            raise ValueError("Expected an NVFP4 quantized model")
+    elif expected_format != "merged_16bit" or quantized:
         raise ValueError("Expected a standalone 16-bit model, not quantized weights or an adapter")
     if not (directory / "tokenizer_config.json").is_file():
         raise ValueError("Merged model has no tokenizer configuration")
@@ -77,6 +84,7 @@ def validate_model(directory):
     if not weights:
         raise ValueError("Merged model has no safetensors weights")
     tensors = {}
+    packed = False
     for path in weights:
         if path.is_symlink():
             raise ValueError("Merged weights must be stored in the model directory")
@@ -94,13 +102,18 @@ def validate_model(directory):
                 continue
             start, end = value["data_offsets"]
             width = {"F16": 2, "BF16": 2, "F32": 4, "F64": 8, "I64": 8,
-                     "I32": 4, "I16": 2, "I8": 1, "U8": 1, "BOOL": 1}.get(value["dtype"])
+                     "I32": 4, "I16": 2, "I8": 1, "U8": 1, "BOOL": 1, "F8_E4M3": 1, "F8_E5M2": 1, "F8_E4M3FN": 1}.get(value["dtype"])
+            if expected_format == "merged_16bit" and value["dtype"].startswith("F8"):
+                raise ValueError(f"Unexpected quantized tensor in 16-bit model: {key}")
             if (width is None or not 0 <= start <= end <= payload
                     or end - start != math.prod(value["shape"]) * width):
                 raise ValueError(f"Incomplete or unsupported tensor: {key}")
             if key in tensors or ".lora_" in key or "quant_state" in key:
                 raise ValueError(f"Unmerged or duplicate tensor: {key}")
+            packed = packed or (value["dtype"] == "U8" and key.endswith(".weight"))
             tensors[key] = path.name
+    if expected_format == "nvfp4" and (not packed or not any("weight_scale" in key for key in tensors)):
+        raise ValueError("NVFP4 model is missing packed weights or quantization scales")
     if not tensors:
         raise ValueError("Merged model contains no tensors")
     index_path = directory / "model.safetensors.index.json"
@@ -117,8 +130,9 @@ def validate_model(directory):
 
 def publish(destination, cfg, metrics):
     staging, target = destination
-    info = validate_model(staging)
-    metadata = {"name": target.name, "format": "merged_16bit", "source_model": cfg["model"],
+    export_format = cfg.get("actual_export_format", "merged_16bit")
+    info = validate_model(staging, expected_format=export_format)
+    metadata = {"name": target.name, "format": export_format, "source_model": cfg["model"],
                 "run_name": cfg.get("name", ""), "created_at": datetime.now(timezone.utc).isoformat(),
                 "validation": metrics, **info}
     (staging / MANIFEST).write_text(json.dumps(metadata, indent=2) + "\n")
@@ -140,7 +154,7 @@ def list_models(root):
             data = json.loads((directory / MANIFEST).read_text())
             if validate_name(data["name"]) != directory.name:
                 continue
-            validate_model(directory)
+            validate_model(directory, expected_format=data.get("format", "merged_16bit"))
             found.append({**data, "path": "/outputs/models/" + directory.name})
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
             continue

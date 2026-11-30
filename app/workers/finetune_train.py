@@ -35,9 +35,11 @@ from trl import SFTConfig, SFTTrainer
 try:  # Direct container entrypoint vs package imports in tests.
     from finetune_policy import split_indices
     import finetune_exports
+    from nvfp4_plan import plan_merge
 except ModuleNotFoundError:
     from app.workers.finetune_policy import split_indices
     from app.workers import finetune_exports
+    from app.workers.nvfp4_plan import plan_merge
 
 PROGRESS = "@@PROGRESS@@"
 RESULT = "@@RESULT@@"
@@ -59,6 +61,7 @@ def load_model(cfg: dict[str, Any]):
     dtype = cfg.get("dtype") or "auto"
     model, tokenizer = FastLanguageModel.from_pretrained(
         model_name=cfg["model"],
+        revision=(cfg.get("merge_plan") or {}).get("source_revision") or "main",
         max_seq_length=int(cfg["max_seq_length"]),
         dtype=None if dtype == "auto" else dtype,
         load_in_4bit=bool(cfg.get("load_in_4bit", True)),
@@ -309,26 +312,34 @@ def main() -> int:
     out = Path(cfg["output_dir"])
     out.mkdir(parents=True, exist_ok=True)
 
-    reservation = (finetune_exports.reserve_destination(cfg["model_store_dir"], cfg["output_model_name"])
-                   if cfg.get("output_model_name") else contextlib.nullcontext(None))
+    # Resolve the original base before spending GPU time on training.
+    plan = cfg.get("merge_plan") or plan_merge(cfg, cache_dir="/hf/hub", token=os.getenv("HF_TOKEN"))
+    if plan:
+        cfg["merge_plan"] = plan
+        Path(sys.argv[1]).write_text(json.dumps(cfg, indent=2))
     try:
+        phase(f"loading {cfg['model']}")
+        model, tokenizer = load_model(cfg)
+        phase("preparing dataset")
+        dataset, text_field = build_dataset(cfg, tokenizer)
+        phase("training")
+        result = train(cfg, model, tokenizer, dataset, text_field, out)
+        phase("saving")
+        if plan:
+            # Save the validated best adapter before changing model precision.
+            save({**cfg, "export": "adapter"}, model, tokenizer, out)
+            with (out / "export-data.jsonl").open("w") as stream:
+                for text in dataset[text_field]:
+                    stream.write(json.dumps({"text": text}) + "\n")
+            (out / "export-receipt.json").write_text(json.dumps({"metrics": result.metrics, "plan": plan}, indent=2))
+            chown_tree(out, int(cfg.get("uid", -1)), int(cfg.get("gid", -1)))
+            # exec releases all training allocations, including compiled-model references.
+            os.execv(sys.executable, [sys.executable, str(Path(__file__).with_name("nvfp4_export.py")), sys.argv[1]])
+        reservation = (finetune_exports.reserve_destination(cfg["model_store_dir"], cfg["output_model_name"])
+                       if cfg.get("output_model_name") else contextlib.nullcontext(None))
         with reservation as destination:
-            phase(f"loading {cfg['model']}")
-            model, tokenizer = load_model(cfg)
-            phase("preparing dataset")
-            dataset, text_field = build_dataset(cfg, tokenizer)
-            phase("training")
-            result = train(cfg, model, tokenizer, dataset, text_field, out)
-            phase("saving")
             artefacts = save(cfg, model, tokenizer, out, destination, result.metrics)
-            emit(
-                RESULT,
-                {
-                    "model": cfg["model"],
-                    "metrics": {k: v for k, v in (result.metrics or {}).items()},
-                    **artefacts,
-                },
-            )
+            emit(RESULT, {"model": cfg["model"], "metrics": dict(result.metrics or {}), **artefacts})
     finally:
         chown_tree(out, int(cfg.get("uid", -1)), int(cfg.get("gid", -1)))
     return 0

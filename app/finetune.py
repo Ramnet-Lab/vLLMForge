@@ -14,11 +14,13 @@ checked against the utilisation budget.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import math
 import os
 import re
+import shutil
 import uuid
 from pathlib import Path
 from typing import Any, Literal
@@ -28,6 +30,7 @@ from pydantic import BaseModel, Field, model_validator
 from app import db, docker_ctl, events, hf, jobs, safety, servers
 from app.config import settings
 from app.workers import finetune_exports
+from app.workers.nvfp4_plan import plan_merge
 
 log = logging.getLogger("llmd.finetune")
 
@@ -190,6 +193,8 @@ class FinetuneConfig(BaseModel):
     )
     dataset: DatasetSpec = Field(default_factory=DatasetSpec)
     output_model_name: str = Field("", max_length=64, description="Name in the model store for a merged_16bit export. Blank keeps the legacy run-folder export.")
+    merge_base_model: str = Field("", description="Original unquantized checkpoint for NVFP4 merging. Blank follows the source model's declared lineage.")
+    merge_output_format: Literal["auto", "bf16"] = Field("auto", description="Auto re-quantizes NVFP4 sources after merging; bf16 keeps the larger merged model.")
     chat_template_override: str | dict[str, str] | None = Field(None, description="Exact tokenizer template used to render preformatted training rows; preserved in the exported model.")
 
     @model_validator(mode="after")
@@ -233,7 +238,7 @@ FORM_GROUPS = [
         "id": "export",
         "title": "Export",
         "blurb": "An adapter alone cannot be served: its recorded base is a bnb-4bit repo.",
-        "fields": ["export", "output_model_name", "gguf_quant"],
+        "fields": ["export", "output_model_name", "merge_base_model", "merge_output_format", "gguf_quant"],
     },
 ]
 
@@ -303,10 +308,13 @@ def build_job(config: FinetuneConfig) -> jobs.JobSpec:
     if config.output_model_name:
         finetune_exports.check_destination(settings.output_dir / "models", config.output_model_name)
 
+    merge_plan = export_plan(config)
     run_id = uuid.uuid4().hex[:12]
     run_dir = jobs.output_dir(run_id, _slug(config.name or config.model.split("/")[-1]))
 
     payload = config.model_dump()
+    if merge_plan:
+        payload["merge_plan"] = merge_plan
     payload["output_dir"] = "/out"
     payload["model_store_dir"] = "/model-store"
     # Container writes land as root otherwise, and the dashboard could then
@@ -377,7 +385,7 @@ def parse_progress(line: str, progress: dict) -> dict | None:
         update["phase"] = payload["phase"]
     for key in ("learning_rate", "epoch", "grad_norm", "train_runtime", "train_loss",
                 "eval_loss", "eval_runtime", "train_rows", "validation_rows", "validation_split",
-                "best_eval_loss", "best_checkpoint", "stopped_early"):
+                "best_eval_loss", "best_checkpoint", "stopped_early", "export_eval_loss"):
         if key in payload:
             update[key] = payload[key]
 
@@ -461,7 +469,11 @@ def estimate_bytes(config: FinetuneConfig) -> tuple[int, float | None, str]:
     return int((weights + activations + runtime) * GIB), params_b, basis
 
 
-async def check_memory(config: FinetuneConfig) -> dict:
+def export_plan(config):
+    return plan_merge(config.model_dump(), cache_dir=str(settings.hf_cache / "hub"), token=hf.token() or None)
+
+
+async def check_memory(config: FinetuneConfig, *, export_job=None) -> dict:
     """Verdict-shaped pre-flight. Fine-tuning takes no util fraction, so this
     compares an estimate against what the host actually has free right now."""
     budget = await safety.current_budget()
@@ -472,6 +484,18 @@ async def check_memory(config: FinetuneConfig) -> dict:
             finetune_exports.check_destination(settings.output_dir / "models", config.output_model_name)
         except ValueError as exc:
             return safety.Verdict(ok=False, level="block", message=str(exc), budget=payload).as_dict()
+    try:
+        merge_plan = await asyncio.to_thread(retry_export_plan, export_job, config) if export_job else await asyncio.to_thread(export_plan, config)
+    except Exception as exc:
+        return safety.Verdict(ok=False, level="block", message=f"Export preflight: {exc}", budget=payload).as_dict()
+    if merge_plan and params_b:
+        need = max(need, int((params_b * 2.5 + 4) * GIB))
+        basis = "NVFP4 merge, calibration and export at ~2.5 GiB per billion parameters"
+        resume = await asyncio.to_thread(export_intermediate, export_job, merge_plan) if export_job else None
+        disk_factor = (1.5 if merge_plan['format'] == 'nvfp4' else 2.5) if resume else 5
+        if shutil.disk_usage(settings.output_dir).free < int(params_b * disk_factor * GIB):
+            detail = 'final model export' if resume else 'original weights, temporary 16-bit merge and final export'
+            return safety.Verdict(ok=False, level="block", message=f"Insufficient disk for {detail}", budget=payload).as_dict()
     # `label` rather than the fraction: a tenant whose engine declares no
     # utilisation has util=None, and formatting that with :g raises. For one
     # that does declare it the label is the identical string.
@@ -815,15 +839,22 @@ def serve_plan(job: dict, *, name: str) -> dict:
         raise ValueError("this run left no output directory")
 
     config = meta.get("config") or {}
-    export = meta.get("export") or result.get("export") or "adapter"
+    export = result.get("export") or meta.get("export") or "adapter"
     if config.get("output_model_name"):
         model_name = finetune_exports.validate_name(config["output_model_name"])
         directory = settings.output_dir / "models" / model_name
         if not (directory / finetune_exports.MANIFEST).is_file():
             raise ValueError("The named model has not finished publishing")
-        finetune_exports.validate_model(directory)
+        manifest = json.loads((directory / finetune_exports.MANIFEST).read_text())
+        finetune_exports.validate_model(directory, expected_format=manifest.get("format", "merged_16bit"))
         return {"engine": "vllm", "model": _served_path(directory), "args": {},
-                "adapter": None, "note": f"Serving {model_name} as a standalone 16-bit model."}
+                "adapter": None, "note": f"Serving {model_name} as a standalone model."}
+
+    if export == "nvfp4":
+        directory = run_dir / "nvfp4"
+        finetune_exports.validate_model(directory, expected_format="nvfp4")
+        return {"engine": "vllm", "model": _served_path(directory), "args": {},
+                "adapter": None, "note": "Serving a standalone NVFP4 model."}
 
     # A gguf export is a llama.cpp model, and until there was a llama.cpp engine
     # this branch did not exist: "gguf".startswith("merged") is False, so a gguf
@@ -891,3 +922,104 @@ def serve_plan(job: dict, *, name: str) -> dict:
             f"export=merged_16bit to get a standalone model."
         ),
     }
+
+
+def export_retry_config(job, *, name='', output_model_name='', merge_base_model=''):
+    """Re-export a saved, validated adapter. Never resubmit the training command."""
+    if job.get('kind') != KIND or job.get('status') not in jobs.TERMINAL:
+        raise ValueError('Only a finished fine-tune job can retry export')
+    meta = job.get('spec', {}).get('meta') or {}
+    source = Path(meta.get('export_source_run_dir') or meta.get('run_dir') or '').resolve()
+    if settings.output_dir.resolve() not in source.parents:
+        raise ValueError('Export source is outside the Forge output store')
+    if not (source / 'adapter/adapter_model.safetensors').is_file() or not (source / 'split.json').is_file():
+        raise ValueError('This run has no saved adapter and validation split to export')
+    raw = json.loads((source / 'config.json').read_text())
+    metrics = (job.get('result') or {}).get('metrics') or (job.get('progress') or {})
+    receipt = source / 'export-receipt.json'
+    if receipt.exists():
+        metrics = json.loads(receipt.read_text())['metrics']
+    elif meta.get('export_receipt'):
+        metrics = meta['export_receipt']['metrics']
+    best = metrics.get('best_eval_loss')
+    if not isinstance(best, (int, float)) or not math.isfinite(best):
+        raise ValueError('This run has no validated best checkpoint to export')
+    fields = {k: v for k, v in raw.items() if k in FinetuneConfig.model_fields}
+    fields.update(name=name or fields.get('name', '') + '-export', export='merged_16bit')
+    if output_model_name:
+        fields['output_model_name'] = output_model_name
+    if merge_base_model:
+        fields['merge_base_model'] = merge_base_model
+    config = FinetuneConfig(**fields)
+    return config, source, {'metrics': {k: v for k, v in metrics.items() if k in (
+        'best_eval_loss', 'best_checkpoint', 'train_rows', 'validation_rows', 'validation_split', 'stopped_early')}}
+
+
+def retry_export_plan(job, config):
+    """Keep the exact checkpoint revisions used to train and merge this adapter."""
+    meta = job.get('spec', {}).get('meta') or {}
+    source = Path(meta.get('export_source_run_dir') or meta.get('run_dir') or '').resolve()
+    if settings.output_dir.resolve() not in source.parents:
+        raise ValueError('Export source is outside the Forge output store')
+    saved = meta.get('merge_plan')
+    for path in (source / 'export-receipt.json', source / 'config.json',
+                 Path(meta.get('run_dir') or '') / 'config.json'):
+        if not saved and path.is_file():
+            raw = json.loads(path.read_text())
+            saved = raw.get('plan') or raw.get('merge_plan')
+    if (saved and saved.get('source') == config.model
+            and (not config.merge_base_model or config.merge_base_model == saved.get('base'))):
+        return {**saved, 'format': 'merged_16bit' if config.merge_output_format == 'bf16' else 'nvfp4'}
+    return export_plan(config)
+
+
+def export_intermediate(job, plan):
+    meta = job.get('spec', {}).get('meta') or {}
+    prior = Path(meta.get('export_resume_run_dir') or meta.get('run_dir') or '').resolve()
+    if (settings.output_dir.resolve() in prior.parents and (prior / 'merge-complete.json').is_file()
+            and (prior / 'merged-base').is_dir()):
+        receipt = json.loads((prior / 'merge-complete.json').read_text())
+        if receipt.get('plan') == plan:
+            finetune_exports.validate_model(prior / 'merged-base')
+            return prior, receipt
+    return None
+
+
+def build_export_job(job, **options):
+    config, source, receipt = export_retry_config(job, **options)
+    plan = retry_export_plan(job, config)
+    if not plan:
+        raise ValueError('Export retry currently handles NVFP4 base models')
+    if config.output_model_name:
+        finetune_exports.check_destination(settings.output_dir / 'models', config.output_model_name)
+    run_id = uuid.uuid4().hex[:12]
+    run_dir = jobs.output_dir(run_id, _slug(config.name))
+    payload = config.model_dump()
+    payload.update(output_dir='/out', export_source_dir='/source', model_store_dir='/model-store',
+                   uid=os.getuid(), gid=os.getgid(), merge_plan=plan, export_receipt=receipt)
+    if config.dataset.source == 'local':
+        path = dataset_path(config.dataset.reference.removeprefix('/datasets/'))
+        if not path.is_file():
+            raise ValueError('Original training dataset is missing')
+        payload['dataset']['reference'] = '/datasets/' + path.name
+    resume_mounts = []
+    resume = export_intermediate(job, plan)
+    if resume:
+        prior, receipt_data = resume
+        payload.update(export_resume_dir='/resume-merged', merge_resume_receipt=receipt_data)
+        resume_mounts.append(docker_ctl.Mount(prior / 'merged-base', '/resume-merged', read_only=True))
+    (run_dir / 'config.json').write_text(json.dumps(payload, indent=2))
+    env = {'HF_HOME': '/hf', 'PYTHONUNBUFFERED': '1'}
+    if hf.token():
+        env['HF_TOKEN'] = hf.token()
+    return jobs.JobSpec(kind=KIND, title=f'export {config.model}', image=settings.finetune_image,
+        command=['/worker/nvfp4_export.py', '/out/config.json'], env=env,
+        mounts=[*resume_mounts, docker_ctl.Mount(settings.hf_cache, '/hf'), docker_ctl.Mount(source, '/source', read_only=True),
+                docker_ctl.Mount(run_dir, '/out'), docker_ctl.Mount(settings.dataset_dir, '/datasets', read_only=True),
+                docker_ctl.Mount(settings.output_dir / 'models', '/model-store'),
+                docker_ctl.Mount(WORKER_DIR, '/worker', read_only=True)],
+        gpu=True, entrypoint='python', workdir='/work', network='bridge',
+        meta={'run_id': run_id, 'run_dir': str(run_dir), 'model': config.model, 'export': 'nvfp4',
+              'config': config.model_dump(), 'export_source_run_dir': str(source),
+              'export_receipt': receipt, 'merge_plan': plan, 'parent_job_id': job['id'],
+              **({'export_resume_run_dir': str(prior)} if resume_mounts else {})})

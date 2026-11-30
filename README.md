@@ -726,3 +726,34 @@ scripts/setup.sh --dev
 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) describes how the pieces fit: the
 process topology and why it is a host process, the module layering, how a job
 becomes a container, and what to write where when adding a feature.
+
+### NVFP4 fine-tune exports
+
+`merged_16bit` remains the API's standalone-merge selection. For an NVFP4 source,
+`merge_output_format=auto` resolves its declared original base, merges the saved best
+LoRA in BF16, calibrates on training examples, evaluates the held-out 20%, and exports
+NVFP4 through NVIDIA Model Optimizer 0.48.0. Set `merge_output_format=bf16` to retain
+16-bit output, or `merge_base_model` when lineage cannot be inferred unambiguously.
+The output manifest records the actual format and separate `export_eval_loss`.
+Export uses fresh processes, CPU merging, and balanced GPU placement with headroom.
+It requires the updated fine-tuning image and enough space for original weights,
+the intermediate merge and final export. The intermediate is removed after publication;
+the saved adapter remains available. An export loss above the training best ×1.25 +0.05
+blocks publication and automatic deployment.
+
+`POST /api/finetune/jobs/{id}/check-export` checks a completed run's saved adapter and
+capacity. `POST /api/finetune/jobs/{id}/retry-export` starts a separate export-only job;
+optional JSON fields are `name`, `output_model_name`, and `merge_base_model`. The original
+run is mounted read-only. A retry cannot target running training, an unvalidated adapter,
+an existing output model, or a concurrently active retry for the same source. The caller
+must unload inference before submission; Grid's admin integration coordinates this.
+
+Export retries retain the pinned training/base revisions. If an earlier attempt finished
+the BF16 merge, a retry verifies its receipt and adapter hash and reuses that intermediate
+read-only; capacity checks reserve only the remaining export space. A borrowed intermediate
+is retained so earlier attempts keep their recovery artifact.
+
+Before multi-GPU export, a tensor-copy integrity probe checks peer transfers in both
+directions. If the host corrupts peer copies, the export process stages cross-device
+transfers through CPU memory and verifies them again. This changes neither saved
+weights nor the serving processes. A numerical probe runs before calibration.

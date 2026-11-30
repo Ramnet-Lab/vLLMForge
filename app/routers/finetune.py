@@ -176,3 +176,49 @@ async def serve(job_id: str, payload: ServeIn) -> dict:
         },
     )
     return {"server": server, "note": plan["note"], "adapter": plan["adapter"]}
+
+
+class RetryExportIn(BaseModel):
+    name: str = Field('', max_length=200)
+    output_model_name: str = Field('', max_length=64)
+    merge_base_model: str = Field('', max_length=300)
+
+
+_export_submission_lock = asyncio.Lock()
+
+
+async def _export_source(job_id, payload):
+    job = await asyncio.to_thread(jobs.manager.get, job_id)
+    if job is None:
+        raise HTTPException(404, 'No such fine-tune job')
+    try:
+        config, _, _ = await asyncio.to_thread(svc.export_retry_config, job, **payload.model_dump())
+        if not await asyncio.to_thread(svc.retry_export_plan, job, config):
+            raise ValueError('Export retry currently handles NVFP4 base models')
+    except (ValueError, OSError) as exc:
+        raise HTTPException(409, str(exc)) from None
+    return job, config
+
+
+@router.post('/jobs/{job_id}/check-export')
+async def check_export(job_id: str, payload: RetryExportIn):
+    job, config = await _export_source(job_id, payload)
+    return await svc.check_memory(config, export_job=job)
+
+
+@router.post('/jobs/{job_id}/retry-export', status_code=201)
+async def retry_export(job_id: str, payload: RetryExportIn):
+    async with _export_submission_lock:
+        job, config = await _export_source(job_id, payload)
+        for prior in jobs.manager.list(svc.KIND, 200):
+            if ((prior.get('spec') or {}).get('meta') or {}).get('parent_job_id') == job_id and prior['status'] not in jobs.TERMINAL:
+                raise HTTPException(409, 'An export retry for this job is already active')
+        verdict = await svc.check_memory(config, export_job=job)
+        if not verdict['ok']:
+            raise HTTPException(409, detail=verdict)
+        try:
+            spec = await asyncio.to_thread(svc.build_export_job, job, **payload.model_dump())
+        except (ValueError, OSError) as exc:
+            raise HTTPException(409, str(exc)) from None
+        ident = await jobs.manager.submit(spec)
+        return {'job_id': ident, 'run_dir': spec.meta['run_dir'], 'safety': verdict}
