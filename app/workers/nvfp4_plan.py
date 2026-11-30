@@ -23,6 +23,21 @@ def quantization_exclusions(config, extra=None):
     return sorted(set(values))
 
 
+def source_kv_cache_format(config, extra=None):
+    sections = [config.get('quantization_config') or {}, (extra or {}).get('quantization') or {}]
+    for section in sections:
+        value = section.get('kv_cache_scheme') or section.get('kv_cache_quant_algo')
+        if not value:
+            continue
+        if isinstance(value, dict):
+            value = {8: 'fp8', 4: 'nvfp4'}.get(value.get('num_bits')) if value.get('type') == 'float' else 'unsupported'
+        value = str(value).lower()
+        if value in {'fp8', 'nvfp4'}:
+            return value
+        raise ValueError(f'Unsupported source KV-cache quantization: {value}')
+    return None
+
+
 def structural_config(config):
     keys = {'model_type', 'architectures', 'hidden_size', 'intermediate_size', 'num_hidden_layers',
             'num_attention_heads', 'num_key_value_heads', 'head_dim', 'vocab_size', 'num_experts',

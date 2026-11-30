@@ -164,3 +164,19 @@ def test_source_precision_exclusions_support_both_modelopt_metadata_formats():
                                         {'quantization': {'exclude_modules': patterns}}) == patterns
     with pytest.raises(ValueError, match='exclusion metadata'):
         plans.quantization_exclusions({'quantization_config': {'ignore': 'not-a-list'}})
+
+
+@pytest.mark.parametrize('metadata,expected', [
+    ({'kv_cache_scheme': {'dynamic': False, 'num_bits': 8, 'type': 'float'}}, 'fp8'),
+    ({'kv_cache_quant_algo': 'FP8'}, 'fp8'),
+    ({'kv_cache_quant_algo': 'NVFP4'}, 'nvfp4'),
+    ({}, None),
+])
+def test_preserves_source_kv_cache_precision(metadata, expected):
+    assert plans.source_kv_cache_format({'quantization_config': metadata}) == expected
+    assert plans.source_kv_cache_format({}, {'quantization': metadata}) == expected
+
+
+def test_unknown_kv_cache_precision_fails_instead_of_silently_changing_memory_needs():
+    with pytest.raises(ValueError, match='KV-cache quantization'):
+        plans.source_kv_cache_format({'quantization_config': {'kv_cache_quant_algo': 'INT8'}})

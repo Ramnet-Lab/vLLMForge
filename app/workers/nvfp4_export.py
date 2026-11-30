@@ -16,11 +16,11 @@ from pathlib import Path
 
 try:
     from finetune_policy import split_indices
-    from nvfp4_plan import structural_config, metadata, quantization_exclusions
+    from nvfp4_plan import structural_config, metadata, quantization_exclusions, source_kv_cache_format
     import finetune_exports
 except ModuleNotFoundError:
     from app.workers.finetune_policy import split_indices
-    from app.workers.nvfp4_plan import structural_config, metadata, quantization_exclusions
+    from app.workers.nvfp4_plan import structural_config, metadata, quantization_exclusions, source_kv_cache_format
     from app.workers import finetune_exports
 
 
@@ -75,6 +75,13 @@ def configure_gpu_transfers():
     by staging cross-device Tensor.to calls through host memory.
     """
     import torch
+    architectures = sorted({'.'.join(map(str, torch.cuda.get_device_capability(i)))
+                            for i in range(torch.cuda.device_count())})
+    # The training image lists every GPU architecture; JIT only for this host.
+    os.environ['TORCH_CUDA_ARCH_LIST'] = ';'.join(architectures)
+    if Path('/hf').is_dir():
+        os.environ.setdefault('TORCH_EXTENSIONS_DIR',
+            f'/hf/forge-kernels/{torch.__version__}-cu{torch.version.cuda}/' + '-'.join(architectures))
     if getattr(torch.Tensor.to, '_forge_host_staged', False):
         return
     broken = False
@@ -138,7 +145,7 @@ def load_plain(path, device):
         path, config=config, dtype=torch.bfloat16, **placement,
         low_cpu_mem_usage=True, trust_remote_code=False, attn_implementation=attention,
     )
-    if device == 'cuda' and any(str(d) in {'cpu', 'disk'} for d in model.hf_device_map.values()):
+    if device == 'cuda' and any(parameter.device.type != 'cuda' for parameter in model.parameters()):
         raise ValueError('Original model does not fit across the available GPUs with calibration headroom')
     return model
 
@@ -247,8 +254,13 @@ def quantize_and_publish(cfg, source, out):
             for pattern in exclusions)]
         quant_cfg['quant_cfg'].extend({'quantizer_name': name + '.*', 'enable': False} for name in excluded)
         phase(f'preserving source precision exclusions ({len(excluded)} modules)')
+        kv_format = source_kv_cache_format(source_meta['config'], source_meta.get('quant'))
+        if kv_format:
+            kv_cfg = mtq.FP8_KV_CFG if kv_format == 'fp8' else mtq.NVFP4_KV_CFG
+            quant_cfg = mtq.update_quant_cfg_with_kv_cache_quant(quant_cfg, kv_cfg['quant_cfg'])
+            phase(f'calibrating source {kv_format.upper()} KV-cache precision')
         quant_cfg['quant_cfg'].extend({'quantizer_name': pattern, 'enable': False}
-            for pattern in ('*audio_tower*', '*audio_encoder*', '*audio_model*', '*embed_audio*'))
+            for pattern in ('*vision*', '*audio_tower*', '*audio_encoder*', '*audio_model*', '*embed_audio*'))
         # Keep the vision/audio towers and lm_head unquantized. Calibration
         # draws only from training rows; the held-out 20% never tunes the quantizers.
         def calibrate(current):

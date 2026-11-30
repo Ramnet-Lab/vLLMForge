@@ -757,3 +757,8 @@ Before multi-GPU export, a tensor-copy integrity probe checks peer transfers in 
 directions. If the host corrupts peer copies, the export process stages cross-device
 transfers through CPU memory and verifies them again. This changes neither saved
 weights nor the serving processes. A numerical probe runs before calibration.
+
+NVFP4 export preserves the source checkpoint's declared precision exclusions and
+FP8/NVFP4 KV-cache format. Cache scales are recalibrated with the training partition
+and exported with the weights, so cloned servers retain their effective cache memory
+requirements when `kv_cache_dtype=auto`.
