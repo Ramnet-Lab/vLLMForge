@@ -10,6 +10,8 @@ from transformers import AutoConfig
 if Version(metadata.version("vllm")) >= Version("0.34.0"):
     config = {"model_type": "gemma4", "architectures": ["Gemma4ForConditionalGeneration"],
               "text_config": {"model_type": "gemma4_text", "num_hidden_layers": 6,
+                              "hidden_size": 5376, "num_attention_heads": 32,
+                              "num_kv_shared_layers": 0, "attention_k_eq_v": True,
                               "layer_types": ["sliding_attention"] * 5 + ["full_attention"],
                               "head_dim": 256, "num_key_value_heads": 16,
                               "per_layer_config": {"5": {"head_dim": 512, "num_key_value_heads": 4}}}}
