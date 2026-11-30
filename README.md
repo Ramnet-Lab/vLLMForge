@@ -491,6 +491,14 @@ docker build -t llmd/heretic:latest -f docker/heretic.Dockerfile docker/
 docker build -t llmd/finetune:latest -f docker/finetune.Dockerfile docker/
 ```
 
+Set `export=merged_16bit` and `output_model_name=tron-v1` to publish a standalone
+model in `LLMD_OUTPUT_DIR/models/tron-v1`. Named exports appear in Models → Saved
+models and the vLLM Serve picker, independently of retained job history. Names
+are unique; a filesystem lock reserves the name during training and publication
+is atomic after shard validation. The original base and run adapter are retained.
+The worker preserves `chat_template_override` when supplied by a dataset renderer.
+This export is 16-bit; converting to NVFP4 is a separate quantization operation.
+
 Fine-tuning always uses an 80/20 training/validation split of the selected source
 rows (after `max_rows`), with validation rounded up. At least five distinct
 examples are required; duplicate normalized text is rejected. The fixed seed and
