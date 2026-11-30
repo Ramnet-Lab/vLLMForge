@@ -114,11 +114,11 @@ reattaches to their logs when it comes back.
   usually wants a reboot. Everything else, including the whole UI and model
   downloads, works on a machine with no GPU at all.
 * The vLLM container image. `scripts/setup.sh` builds it for you as
-  `llmd/vllm:latest` from `docker/vllm.Dockerfile`, which is
-  `nvcr.io/nvidia/vllm:26.07-py3` plus the xgrammar that image's own vLLM
-  imports — without it every request carrying `tools` comes back a 500. The NGC
-  base is about 22 GB and is pulled by the build; pull it beforehand if you
-  would rather not wait. **Every node in a cluster needs this image**, because
+  `llmd/vllm:latest` from `docker/vllm.Dockerfile`. Hardware detection selects
+  `vllm/vllm-openai:v0.34.0` for x86 discrete GPUs and keeps the tested NGC
+  base for unified/ARM systems. Current images retain their bundled dependencies;
+  build checks cover native Gemma per-layer configs and tool-parser imports.
+  The build downloads the base image. **Every node in a cluster needs this image**, because
   each rank of a pooled engine runs it on its own machine.
 * Optionally, the llama.cpp image, if you want to serve GGUF. `scripts/setup.sh`
   offers it as `llmd/llamacpp:latest` from `docker/llamacpp.Dockerfile`, built on

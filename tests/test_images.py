@@ -28,8 +28,7 @@ def test_anything_unproven_keeps_the_base_a_spark_needs(kind):
 
 
 def test_aarch64_stays_on_ngc_even_with_a_discrete_card():
-    """The official x86 image has no build for this architecture, so 'discrete'
-    is not enough to send an aarch64 machine to an image it cannot run."""
+    """An x86 runtime upgrade must not replace the tested Spark image."""
     image, why = images.choose_base_image("discrete", "aarch64")
     assert image == images.NGC_BASE
     assert "arch" in why

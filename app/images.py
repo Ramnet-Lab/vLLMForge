@@ -21,7 +21,7 @@ only a positively-measured discrete GPU moves off NGC. Anything unproven —
 detection failed, no accelerator, a unified part, an aarch64 machine — keeps the
 image the Spark has always used. Being wrong in that direction costs nothing
 that was working before; being wrong the other way replaces a working Spark
-image with one that has no build for its architecture.
+image with a runtime that has not been validated on that architecture.
 """
 
 from __future__ import annotations
@@ -49,9 +49,8 @@ def choose_base_image(kind: str, machine: str = "", override: str = "") -> tuple
 
     machine = (machine or platform.machine() or "").lower()
     if machine in ("aarch64", "arm64"):
-        # The Spark and every Jetson. The official x86 image has no build here,
-        # and NGC is the one vendor image that does.
-        return NGC_BASE, f"{machine}: NVIDIA's NGC build is the one that exists for this arch"
+        # Keep the tested Spark/Jetson runtime until a newer ARM build is validated.
+        return NGC_BASE, f"{machine}: keeping the NGC build validated for this architecture"
 
     if kind == "discrete":
         return DISCRETE_BASE, (

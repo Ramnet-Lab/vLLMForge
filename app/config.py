@@ -57,9 +57,9 @@ class Settings:
     )
 
     # --- container images -------------------------------------------------
-    # The NGC image plus the xgrammar its own vLLM imports; docker/vllm.Dockerfile
-    # says why. Set LLMD_VLLM_IMAGE back to nvcr.io/nvidia/vllm:26.07-py3 to run
-    # the base image, and accept that every request carrying tools 500s.
+    # The hardware-selected vLLM base plus Forge's entrypoint and runtime checks.
+    # Current official images keep their bundled dependencies; legacy NGC builds
+    # retain the compatibility fixes described in docker/vllm.Dockerfile.
     vllm_image: str = field(
         default_factory=lambda: _env("LLMD_VLLM_IMAGE", "llmd/vllm:latest")
     )
