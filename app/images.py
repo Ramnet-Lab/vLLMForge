@@ -33,7 +33,7 @@ import platform
 # discover from a model that will not load. This is the version this repo has
 # actually served Gemma 4 and Qwen3 embeddings on.
 NGC_BASE = "nvcr.io/nvidia/vllm:26.07-py3"
-DISCRETE_BASE = "vllm/vllm-openai:v0.27.1"
+DISCRETE_BASE = "vllm/vllm-openai:v0.34.0"
 
 AUTO = "auto"
 

@@ -264,7 +264,7 @@ so a `.env` value will not reach a process you launch by hand with
 | `LLMD_OUTPUT_DIR` | `~/models/outputs` | Job artefacts: fine-tunes, Heretic exports. Mounted into server containers at `/outputs`. |
 | `LLMD_DATASET_DIR` | `~/models/datasets` | Uploaded training data. |
 | `LLMD_VLLM_IMAGE` | `llmd/vllm:latest` | Image vLLM servers run in, and the fallback for cache work. Built by `scripts/setup.sh` from `docker/vllm.Dockerfile`; not something you can pull. |
-| `LLMD_VLLM_BASE_IMAGE` | `nvcr.io/nvidia/vllm:26.07-py3` | The NGC image the vLLM, Heretic and fine-tuning images are built on top of. Not the llama.cpp one. |
+| `LLMD_VLLM_BASE_IMAGE` | `auto` | vLLM 0.34.0 for measured x86 discrete GPUs; the existing NGC base for unified/ARM systems. Fine-tuning has its own pinned Unsloth runtime. |
 | `LLMD_LLAMACPP_IMAGE` | `llmd/llamacpp:latest` | Image llama.cpp servers run in. Built from `docker/llamacpp.Dockerfile`; optional, and only needed where you serve GGUF. |
 | `LLMD_LLAMACPP_BASE_IMAGE` | `ghcr.io/ggml-org/llama.cpp:server-cuda` | What that image is built on. Change it for another backend (`:server-vulkan`, `:server-rocm`, `:server` for CPU) or an architecture the CUDA tag has no build for. |
 | `LLMD_UTILITY_IMAGE` | empty | A container to run root cache work in — deleting a repo, running the download worker. Empty means the vLLM image, which is what has always done it. Set something small on a box that never serves with vLLM. |

@@ -55,7 +55,11 @@ ARG XGRAMMAR_SPEC=">=0.2.2,<0.3"
 # PIP_CONSTRAINT in the NGC image pins numpy and friends; clearing it for this
 # install is the same dance the Heretic image does.
 ENV PIP_CONSTRAINT=""
-RUN pip install --no-cache-dir --no-deps "xgrammar${XGRAMMAR_SPEC}" \
+RUN if python -c "from xgrammar import StructuralTag, normalize_tool_choice, get_model_structural_tag; from vllm.tool_parsers import structural_tag_registry" >/dev/null 2>&1; then \
+        echo "keeping the base image's compatible xgrammar"; \
+    else \
+        pip install --no-cache-dir --no-deps "xgrammar${XGRAMMAR_SPEC}"; \
+    fi \
  && python -c "\
 from xgrammar import StructuralTag, normalize_tool_choice, get_model_structural_tag; \
 from vllm.tool_parsers import structural_tag_registry; \
@@ -68,21 +72,20 @@ print('xgrammar', m.version('xgrammar'), '- tool calling imports cleanly')"
 RUN [ -f /etc/pip/constraint.txt ] || { mkdir -p /etc/pip && : > /etc/pip/constraint.txt; }
 ENV PIP_CONSTRAINT=/etc/pip/constraint.txt
 
-# The last transformers that keeps Gemma 4's config flat. 5.15.0 moved
+# Legacy runtimes need the last transformers that keeps Gemma 4's config flat. 5.15.0 moved
 # global_head_dim / num_global_key_value_heads into a per-layer structure and
-# made head_dim itself raise on global access, which vLLM reads directly:
+# made head_dim itself raise on global access, which old vLLM reads directly:
 #   AmbiguousGlobalPerLayerAttributeError: 'head_dim' is a per-layer attribute
-# The engine dies in config parsing, before a single weight is read.
+# Modern vLLM understands the native per-layer format and keeps its bundled
+# transformers. Do not downgrade it to satisfy the old flat-config workaround.
 ARG TRANSFORMERS_VERSION=5.14.1
 
-# Conditional for the same reason the xgrammar layer is: NGC's base ships 5.6.1,
-# which predates the restructure and is already correct, and reinstalling over it
-# would be a change made to fix a bug that is not there. The probe is functional
-# rather than a version comparison — it asks the config class the actual question
-# vLLM will ask it, so a future release that restores the flat keys needs no edit
-# here.
+# Keep the existing NGC compatibility path for legacy builds, while current
+# official images use the native-config probe below.
 RUN set -eu; \
-    if python3 -c "\
+    if python3 -c "from importlib.metadata import version; from packaging.version import Version; assert Version(version('vllm')) >= Version('0.34.0')" >/dev/null 2>&1; then \
+        echo "modern vLLM reads native per-layer Gemma 4 configs; keeping its bundled transformers"; \
+    elif python3 -c "\
 from transformers.models.gemma4.configuration_gemma4 import Gemma4TextConfig; \
 c = Gemma4TextConfig(global_head_dim=512, num_global_key_value_heads=4); \
 assert getattr(c, 'global_head_dim', None) == 512; \
@@ -94,10 +97,15 @@ assert c.head_dim" >/dev/null 2>&1; then \
     fi; \
     python3 -c "\
 import transformers, vllm; \
+from packaging.version import Version; \
 from transformers.models.gemma4.configuration_gemma4 import Gemma4TextConfig; \
 c = Gemma4TextConfig(global_head_dim=512, num_global_key_value_heads=4); \
-assert getattr(c, 'global_head_dim', None) == 512, 'global_head_dim still hidden'; \
-print('transformers', transformers.__version__, '- Gemma 4 config reads flat, vLLM', vllm.__version__)"
+assert Version(vllm.__version__) >= Version('0.34.0') or getattr(c, 'global_head_dim', None) == 512, 'global_head_dim still hidden'; \
+print('transformers', transformers.__version__, '- vLLM', vllm.__version__)"
+
+# Native heterogeneous exports must load without changing their configuration.
+COPY check_serving_runtime.py /usr/local/bin/llmd-check-serving-runtime.py
+RUN python /usr/local/bin/llmd-check-serving-runtime.py
 
 # The dashboard sends a complete `vllm serve ...` argv as the container command.
 # The two supported bases disagree about entrypoints — NGC's runs NVIDIA setup
