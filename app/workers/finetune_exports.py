@@ -1,7 +1,6 @@
 """Named standalone exports, shared by the host and GPU worker (stdlib only)."""
 
 import fcntl
-import copy
 import json
 import math
 import re
@@ -14,58 +13,6 @@ from pathlib import Path
 
 NAME_PATTERN = r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}"
 MANIFEST = "forge-model.json"
-
-
-def serving_config(config):
-    """Losslessly serialize Gemma 4's two attention types for older serving runtimes.
-
-    Transformers 5.18 saves global-attention dimensions as per-layer overrides;
-    the serving image's 5.14 constructor cannot validate that representation.
-    Its original global_* fields express the same geometry. Do not enable unsafe
-    global attribute access or flatten any genuinely arbitrary layer overrides.
-    """
-    config = copy.deepcopy(config)
-    kind = config.get("model_type")
-    text = config.get("text_config", {}) if kind == "gemma4" else config if kind == "gemma4_text" else {}
-    if "per_layer_config" not in text:
-        return config
-    overrides = text["per_layer_config"]
-    types = text.get("layer_types", [])
-    if not isinstance(overrides, dict) or len(types) != text.get("num_hidden_layers"):
-        raise ValueError("Cannot serialize this Gemma 4 layer configuration for serving")
-    layers = {}
-    for key, value in overrides.items():
-        if not str(key).isdigit() or not isinstance(value, dict) or set(value) - {"head_dim", "num_key_value_heads"}:
-            raise ValueError("Gemma 4 export has unsupported per-layer overrides; refusing to change its geometry")
-        index = int(key)
-        if not 0 <= index < len(types) or index in layers:
-            raise ValueError("Gemma 4 export has invalid per-layer indices")
-        layers[index] = value
-    local = (text["head_dim"], text["num_key_value_heads"])
-    global_values = set()
-    for index, attention in enumerate(types):
-        values = layers.get(index, {})
-        dims = (values.get("head_dim", local[0]), values.get("num_key_value_heads", local[1]))
-        if attention == "full_attention":
-            global_values.add(dims)
-        elif attention != "sliding_attention" or dims != local:
-            raise ValueError("Gemma 4 export has nonstandard sliding-attention geometry")
-    if len(global_values) != 1:
-        raise ValueError("Gemma 4 global-attention dimensions vary between layers")
-    head, kv = global_values.pop()
-    if text.get("global_head_dim", head) != head or text.get("num_global_key_value_heads", kv) != kv:
-        raise ValueError("Gemma 4 global dimensions conflict with its per-layer configuration")
-    del text["per_layer_config"]
-    text.update(global_head_dim=head, num_global_key_value_heads=kv)
-    return config
-
-
-def prepare_for_serving(directory):
-    path = Path(directory) / "config.json"
-    original = json.loads(path.read_text())
-    normalized = serving_config(original)
-    if normalized != original:
-        path.write_text(json.dumps(normalized, indent=2) + "\n")
 
 
 def validate_name(name):
@@ -170,7 +117,6 @@ def validate_model(directory):
 
 def publish(destination, cfg, metrics):
     staging, target = destination
-    prepare_for_serving(staging)
     info = validate_model(staging)
     metadata = {"name": target.name, "format": "merged_16bit", "source_model": cfg["model"],
                 "run_name": cfg.get("name", ""), "created_at": datetime.now(timezone.utc).isoformat(),

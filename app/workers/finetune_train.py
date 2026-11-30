@@ -271,8 +271,6 @@ def save(cfg: dict[str, Any], model, tokenizer, out: Path, destination=None, met
         phase(f"exporting {export}")
         merged = destination[0] if destination else out / export
         model.save_pretrained_merged(str(merged), tokenizer, save_method=export, maximum_memory_usage=0.5)
-        if not destination and export == "merged_16bit":
-            finetune_exports.prepare_for_serving(merged)
         if destination:
             phase("publishing model to Forge")
             artefacts["model_store"] = finetune_exports.publish(destination, cfg, metrics or {})
