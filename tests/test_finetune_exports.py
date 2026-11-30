@@ -8,6 +8,42 @@ from app import catalog, finetune
 from app.workers import finetune_exports as exports
 
 
+def gemma_config():
+    return {"model_type": "gemma4", "text_config": {"num_hidden_layers": 4,
+            "layer_types": ["sliding_attention", "full_attention"] * 2,
+            "head_dim": 256, "num_key_value_heads": 16,
+            "per_layer_config": {"01": {"head_dim": 512, "num_key_value_heads": 4},
+                                 "03": {"head_dim": 512, "num_key_value_heads": 4}}}}
+
+
+def test_gemma_config_preserves_local_and_global_attention_geometry():
+    source = gemma_config()
+    result = exports.serving_config(source)["text_config"]
+    assert "per_layer_config" not in result
+    assert (result["head_dim"], result["num_key_value_heads"]) == (256, 16)
+    assert (result["global_head_dim"], result["num_global_key_value_heads"]) == (512, 4)
+    assert "per_layer_config" in source["text_config"]
+    assert exports.serving_config(exports.serving_config(source))["text_config"] == result
+
+
+@pytest.mark.parametrize('override', [{"head_dim": 128}, {"num_attention_heads": 2}])
+def test_gemma_conversion_rejects_geometry_it_cannot_preserve(override):
+    source = gemma_config()
+    source["text_config"]["per_layer_config"]["00"] = override
+    with pytest.raises(ValueError): exports.serving_config(source)
+
+
+def test_gemma_global_layers_cannot_be_flattened_if_they_differ():
+    source = gemma_config()
+    source["text_config"]["per_layer_config"]["03"]["head_dim"] = 1024
+    with pytest.raises(ValueError): exports.serving_config(source)
+
+
+def test_other_model_families_keep_their_config():
+    source = {"model_type": "other", "per_layer_config": {"0": {"head_dim": 512}}}
+    assert exports.serving_config(source) == source
+
+
 def write_model(path):
     (path / "config.json").write_text('{"model_type":"test"}')
     (path / "tokenizer_config.json").write_text('{}')
